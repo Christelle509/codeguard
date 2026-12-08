@@ -4,17 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "codeguard"
-version = "0.1.0"
-description = "A lightweight Python static code quality analyzer"
+version = "0.2.0"
+description = "A lightweight static analyzer for Python source code"
 readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "MIT"}
-authors = [
-{name = "Christelle Joseph"}
-]
+authors = [{name = "Christelle Joseph"}]
 
 [project.scripts]
 codeguard = "codeguard.cli:main"
 
-[tool.setuptools.packages.find]
-include = ["codeguard*"]
+[tool.setuptools]
+packages = ["codeguard"]

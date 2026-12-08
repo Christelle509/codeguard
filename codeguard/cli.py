@@ -1,42 +1,46 @@
+"""CodeGuard command-line interface."""
 import argparse
 import json
 import sys
 
-from codeguard.analyzer import analyze_file
+from .analyzer import analyze_file
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(
-        description="CodeGuard - A lightweight Python code quality analyzer."
+        prog="codeguard",
+        description="Statically analyze Python source without executing it.",
     )
-
-    parser.add_argument(
-        "file",
-        help="Path to the Python file to analyze.",
-    )
-
-    args = parser.parse_args()
+    parser.add_argument("file", help="Python source file to analyze")
+    parser.add_argument("--json", action="store_true", help="Print JSON report")
+    parser.add_argument("--max-line-length", type=int, default=88)
+    parser.add_argument("--max-function-lines", type=int, default=50)
+    args = parser.parse_args(argv)
 
     try:
-        report = analyze_file(args.file)
-
+        report = analyze_file(args.file,
+            max_line_length=args.max_line_length,
+            max_function_lines=args.max_function_lines)
     except FileNotFoundError:
-        print(f"Error: File not found: {args.file}", file=sys.stderr)
+        print(f"CodeGuard: file not found: {args.file}", file=sys.stderr)
         return 2
-
     except UnicodeDecodeError:
-        print(f"Error: File is not valid UTF-8: {args.file}", file=sys.stderr)
+        print(f"CodeGuard: file is not valid UTF-8: {args.file}", file=sys.stderr)
         return 2
 
-    print(json.dumps(report, indent=4))
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(f"CodeGuard report: {report['file']}")
+        if not report["findings"]:
+            print("No findings.")
+        for item in report["findings"]:
+            print(f"{item['severity'].upper()} {item['rule_id']} "
+                  f"line {item['line']}: {item['message']}")
+        print(f"Total findings: {report['total_findings']}")
 
-    has_errors = any(
-        finding["severity"] == "error"
-        for finding in report["findings"]
-    )
-
-    return 1 if has_errors else 0
+    return 1 if any(item["severity"] == "error" for item in report["findings"]) else 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())
