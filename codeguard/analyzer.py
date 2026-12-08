@@ -1,148 +1,261 @@
-"""AST-based static analysis. Analyzed source code is never executed."""
+"""AST-based static analysis for Python source code.
+
+The analyzer never executes analyzed source code.
+"""
 from __future__ import annotations
 
 import ast
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Any
 
 
 @dataclass(frozen=True)
 class Finding:
+    """A single static-analysis finding."""
+
     rule_id: str
     severity: str
     message: str
     line: int
 
-    def to_dict(self):
+    def to_dict(self) -> dict[str, str | int]:
+        """Return a JSON-serializable representation of this finding."""
         return asdict(self)
 
 
+def _argument_names(node: ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda) -> set[str]:
+    """Return names introduced as arguments by a function or lambda."""
+    arguments = {
+        argument.arg
+        for argument in (
+            list(node.args.posonlyargs)
+            + list(node.args.args)
+            + list(node.args.kwonlyargs)
+        )
+    }
+    if node.args.vararg:
+        arguments.add(node.args.vararg.arg)
+    if node.args.kwarg:
+        arguments.add(node.args.kwarg.arg)
+    return arguments
+
+
 class _Visitor(ast.NodeVisitor):
-    def __init__(self):
-        self.findings = []
-        self.imports = []
-        self.loaded_names = set()
-        self.scopes = [set()]
+    """Collect imports, local scopes, and findings from an AST."""
 
-    def visit_Import(self, node):
+    def __init__(self, max_function_lines: int) -> None:
+        self.findings: list[Finding] = []
+        self.imports: list[tuple[str, int]] = []
+        self.loaded_names: set[str] = set()
+        self.exported_names: set[str] = set()
+        self.dynamic_import_context: bool = False
+        self.scopes: list[set[str]] = [set()]
+        self.max_function_lines = max_function_lines
+
+    def visit_Import(self, node: ast.Import) -> None:
         for alias in node.names:
-            self.imports.append((alias.asname or alias.name.split(".")[0], node.lineno))
+            imported_name = alias.asname or alias.name.split(".")[0]
+            self.imports.append((imported_name, node.lineno))
+            if alias.name == "importlib":
+                self.loaded_names.add(imported_name)
 
-    def visit_ImportFrom(self, node):
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
         for alias in node.names:
             if alias.name != "*":
-                self.imports.append((alias.asname or alias.name, node.lineno))
+                imported_name = alias.asname or alias.name
+                self.imports.append((imported_name, node.lineno))
 
-    def visit_Name(self, node):
+    def visit_Name(self, node: ast.Name) -> None:
         if isinstance(node.ctx, ast.Load):
             self.loaded_names.add(node.id)
+            if node.id in {"exec", "eval", "globals", "locals", "vars", "__import__", "importlib"}:
+                self.dynamic_import_context = True
 
-    def visit_FunctionDef(self, node):
+    def visit_Assign(self, node: ast.Assign) -> None:
+        for target in node.targets:
+            if (
+                isinstance(target, ast.Name)
+                and target.id == "__all__"
+                and isinstance(node.value, (ast.List, ast.Tuple, ast.Set))
+            ):
+                self.exported_names.update(
+                    element.value
+                    for element in node.value.elts
+                    if isinstance(element, ast.Constant) and isinstance(element.value, str)
+                )
+
+    def visit_AugAssign(self, node: ast.AugAssign) -> None:
+        if isinstance(node.target, ast.Name) and node.target.id == "__all__":
+            self.dynamic_import_context = True
+
+    def visit_Call(self, node: ast.Call) -> None:
+        if (
+            isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "importlib"
+        ):
+            self.dynamic_import_context = True
+        self.generic_visit(node)
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
         self._visit_function(node)
 
-    def visit_AsyncFunctionDef(self, node):
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
         self._visit_function(node)
 
-    def _visit_function(self, node):
+    def _visit_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        self._check_duplicate_name(node)
+        self._check_function_length(node)
+        self._check_unused_local_variables(node)
+
+        self.scopes.append(set())
+        for statement in node.body:
+            self.visit(statement)
+        self.scopes.pop()
+
+    def _check_duplicate_name(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         if node.name in self.scopes[-1]:
-            self.findings.append(Finding("CG006", "warning",
-                f"Duplicate function definition '{node.name}'.", node.lineno))
+            self.findings.append(Finding(
+                "CG006",
+                "warning",
+                f"Duplicate function definition '{node.name}'.",
+                node.lineno,
+            ))
         self.scopes[-1].add(node.name)
 
-        end_line = getattr(node, "end_lineno", node.lineno)
-        if end_line - node.lineno + 1 > 50:
-            self.findings.append(Finding("CG004", "warning",
-                f"Function '{node.name}' exceeds 50 lines.", node.lineno))
+    def _check_function_length(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        end_line = getattr(node, "end_lineno", None) or node.lineno
+        function_length = end_line - node.lineno + 1
+        if function_length > self.max_function_lines:
+            self.findings.append(Finding(
+                "CG004",
+                "warning",
+                f"Function '{node.name}' exceeds {self.max_function_lines} lines.",
+                node.lineno,
+            ))
 
-        args = {arg.arg for arg in (
-            list(node.args.posonlyargs) + list(node.args.args) + list(node.args.kwonlyargs)
-        )}
-        if node.args.vararg:
-            args.add(node.args.vararg.arg)
-        if node.args.kwarg:
-            args.add(node.args.kwarg.arg)
+    def _check_unused_local_variables(
+        self,
+        node: ast.FunctionDef | ast.AsyncFunctionDef,
+    ) -> None:
+        arguments = _argument_names(node)
+        stored_names = {
+            child.id
+            for child in ast.walk(node)
+            if isinstance(child, ast.Name)
+            and isinstance(child.ctx, ast.Store)
+        }
+        loaded_names = {
+            child.id
+            for child in ast.walk(node)
+            if isinstance(child, ast.Name)
+            and isinstance(child.ctx, ast.Load)
+        }
 
-        stores, loads = set(), set()
+        unused_names = stored_names - loaded_names - arguments
+        for name in sorted(unused_names):
+            if name.startswith("_"):
+                continue
+            line_number = next(
+                (
+                    child.lineno
+                    for child in ast.walk(node)
+                    if isinstance(child, ast.Name)
+                    and child.id == name
+                    and isinstance(child.ctx, ast.Store)
+                ),
+                node.lineno,
+            )
+            self.findings.append(Finding(
+                "CG005",
+                "warning",
+                f"Local variable '{name}' is assigned but never used.",
+                line_number,
+            ))
 
-        class LocalVisitor(ast.NodeVisitor):
-            def visit_FunctionDef(self, child):
-                if child is node:
-                    for item in child.body:
-                        self.visit(item)
-            def visit_AsyncFunctionDef(self, child):
-                if child is node:
-                    for item in child.body:
-                        self.visit(item)
-            def visit_Lambda(self, child):
-                return
-            def visit_Name(self, child):
-                if isinstance(child.ctx, ast.Store):
-                    stores.add(child.id)
-                elif isinstance(child.ctx, ast.Load):
-                    loads.add(child.id)
-
-        local_visitor = LocalVisitor()
-        for item in node.body:
-            local_visitor.visit(item)
-
-        for name in sorted(stores - loads - args):
-            if not name.startswith("_"):
-                line = next((n.lineno for n in ast.walk(node)
-                             if isinstance(n, ast.Name) and n.id == name
-                             and isinstance(n.ctx, ast.Store)), node.lineno)
-                self.findings.append(Finding("CG005", "warning",
-                    f"Local variable '{name}' is assigned but never used.", line))
-
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
         self.scopes.append(set())
-        for item in node.body:
-            self.visit(item)
+        for statement in node.body:
+            self.visit(statement)
         self.scopes.pop()
 
-    def visit_ClassDef(self, node):
-        self.scopes.append(set())
-        for item in node.body:
-            self.visit(item)
-        self.scopes.pop()
+
+def _validate_positive_limit(name: str, value: int) -> None:
+    """Validate that a configurable line or function limit is positive."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an integer")
+    if value <= 0:
+        raise ValueError(f"{name} must be greater than zero")
 
 
-def analyze_source(source: str, max_line_length: int = 88,
-                   max_function_lines: int = 50) -> list[Finding]:
-    """Return static-analysis findings ordered by source line."""
+def analyze_source(
+    source: str,
+    max_line_length: int = 88,
+    max_function_lines: int = 50,
+) -> list[Finding]:
+    """Analyze Python source and return findings ordered by line and rule."""
+    if not isinstance(source, str):
+        raise TypeError("source must be a string")
+    _validate_positive_limit("max_line_length", max_line_length)
+    _validate_positive_limit("max_function_lines", max_function_lines)
+
     try:
         tree = ast.parse(source)
-    except SyntaxError as exc:
-        return [Finding("CG001", "error", f"Syntax error: {exc.msg}.", exc.lineno or 1)]
+    except SyntaxError as error:
+        return [Finding(
+            "CG001",
+            "error",
+            f"Syntax error: {error.msg}.",
+            error.lineno or 1,
+        )]
 
-    visitor = _Visitor()
+    visitor = _Visitor(max_function_lines=max_function_lines)
     visitor.visit(tree)
 
-    for number, line in enumerate(source.splitlines(), start=1):
+    for line_number, line in enumerate(source.splitlines(), start=1):
         if len(line) > max_line_length:
-            visitor.findings.append(Finding("CG002", "warning",
-                f"Line exceeds {max_line_length} characters.", number))
+            visitor.findings.append(Finding(
+                "CG002",
+                "warning",
+                f"Line exceeds {max_line_length} characters.",
+                line_number,
+            ))
 
-    for name, line in visitor.imports:
-        if name not in visitor.loaded_names:
-            visitor.findings.append(Finding("CG003", "warning",
-                f"Imported name '{name}' may be unused.", line))
+    for imported_name, line_number in visitor.imports:
+        if (
+            imported_name not in visitor.loaded_names
+            and imported_name not in visitor.exported_names
+            and not visitor.dynamic_import_context
+        ):
+            visitor.findings.append(Finding(
+                "CG003",
+                "warning",
+                f"Imported name '{imported_name}' may be unused.",
+                line_number,
+            ))
 
-    if max_function_lines != 50:
-        visitor.findings = [f for f in visitor.findings if f.rule_id != "CG004"]
-        for node in ast.walk(tree):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                end_line = getattr(node, "end_lineno", node.lineno)
-                if end_line - node.lineno + 1 > max_function_lines:
-                    visitor.findings.append(Finding("CG004", "warning",
-                        f"Function '{node.name}' exceeds {max_function_lines} lines.",
-                        node.lineno))
-
-    return sorted(visitor.findings, key=lambda f: (f.line, f.rule_id))
+    return sorted(visitor.findings, key=lambda finding: (finding.line, finding.rule_id))
 
 
-def analyze_file(path: str | Path, **kwargs) -> dict:
-    """Analyze a UTF-8 Python file and return a JSON-serializable report."""
+def analyze_file(
+    path: str | Path,
+    max_line_length: int = 88,
+    max_function_lines: int = 50,
+) -> dict[str, Any]:
+    """Read a UTF-8 Python file and return a JSON-serializable analysis report."""
+    if not isinstance(path, (str, Path)):
+        raise TypeError("path must be a string or pathlib.Path")
+
     file_path = Path(path)
-    findings = analyze_source(file_path.read_text(encoding="utf-8"), **kwargs)
+    if file_path.is_dir():
+        raise IsADirectoryError(f"Path is a directory: {file_path}")
+    source = file_path.read_text(encoding="utf-8")
+    findings = analyze_source(
+        source,
+        max_line_length=max_line_length,
+        max_function_lines=max_function_lines,
+    )
     return {
         "file": str(file_path),
         "findings": [finding.to_dict() for finding in findings],

@@ -14,5 +14,29 @@ authors = [{name = "Christelle Joseph"}]
 [project.scripts]
 codeguard = "codeguard.cli:main"
 
+[project.optional-dependencies]
+dev = ["coverage>=7", "mypy>=1.18", "ruff>=0.14"]
+
 [tool.setuptools]
 packages = ["codeguard"]
+
+[tool.ruff]
+line-length = 88
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["B", "F", "I", "RUF", "SIM"]
+
+[tool.mypy]
+python_version = "3.10"
+strict = true
+files = ["codeguard"]
+
+[tool.coverage.run]
+source = ["codeguard"]
+branch = true
+
+[tool.coverage.report]
+fail_under = 90
+show_missing = true
+skip_covered = false

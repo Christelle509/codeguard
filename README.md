@@ -41,9 +41,34 @@ After installation, the `codeguard sample.py` command is also available.
 python -m unittest discover -s tests -v
 ```
 
+## Development
+
+Install development tools:
+
+```powershell
+python -m pip install -e ".[dev]"
+```
+
+Run the complete quality workflow:
+
+```powershell
+python -m unittest discover -s tests -v
+python -m ruff check .
+python -m mypy codeguard
+python -m coverage erase
+python -m coverage run -m unittest discover -s tests -v
+python -m coverage report -m
+```
+
 ## Limitations
 
-CodeGuard is an educational portfolio project, not a replacement for Ruff, Pylint, mypy, Bandit, or a professional security audit. Unused-name checks are heuristic and can produce false positives in dynamic or reflection-heavy programs.
+CodeGuard is an educational portfolio project, not a replacement for Ruff, Pylint, mypy, Bandit, or a professional security audit.
+
+- CG003 and CG005 are heuristic AST-based checks and may miss or misclassify dynamic, reflection-heavy, or `exec`/`eval`-based usage.
+- CG005 handles direct nested closures and lambdas but does not perform full data-flow analysis across conditional branches.
+- CG004 uses function end-line metadata and therefore includes the complete AST source range, excluding decorators.
+- CG006 detects duplicate names in the visited lexical scope and does not model conditional or polymorphic overload semantics.
+- CodeGuard does not execute source code, perform security analysis, infer runtime types, or replace a full static-analysis suite.
 
 ## Structure
 
